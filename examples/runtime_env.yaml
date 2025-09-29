@@ -1,0 +1,34 @@
+working_dir: ./
+excludes: ["/.git/",'extra_data','checkpoints/','logs/','outputs/','tensorboard_log/']
+env_vars:
+  TORCH_NCCL_AVOID_RECORD_STREAMS: "1"
+  CUDA_DEVICE_MAX_CONNECTIONS: "1"
+  OMP_NUM_THREADS: "4"
+  MUSA_VISIBLE_DEVICES: "0,1,2,3,4,5,6,7"
+  GLOO_SOCKET_IFNAME: "bond0"
+  # RAY_DEBUG_POST_MORTEM: "1"
+  # MCCL_IB_HCA: "mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_3:1,mlx5_6:1,mlx5_7:1,mlx5_8:1,mlx5_9:1"
+  MCCL_ALGOS": "1"
+  MCCL_IB_GID_INDEX: "3"
+  MCCL_BUFFSIZE: "20971520"
+  MUSA_BLOCK_SCHEDULE_MODE: "1"
+  MUSA_BLOCK_DISTRIBUTION_GRANULARITY: "0"
+  MUSA_EXECUTION_TIMEOUT: "32000000"
+  MUSA_LAUNCH_BLOCKING: "1"
+  ACCELERATOR_BACKEND: "musa"
+  MCCL_PROTOS: "2"
+  MCCL_CHECK_POINTERS: "0"
+  VERL_LOGGING_LEVEL: "INFO"
+  HYDRA_FULL_ERROR: "1" 
+  ACCELERATE_USE_FSDP: '1'
+  FSDP_CPU_RAM_EFFICIENT_LOADING: '1'
+  VLLM_USE_V1: '0'
+  LD_LIBRARY_PATH: /usr/local/musa/lib:$LD_LIBRARY_PATH
+  MUSA_PATCH_PATH: "/data/kun.cheng.39019/musacode/ck-notes-and-src-codes/RL-code/verl-musa-patch-fork"
+  PYTHONPATH: "/data/kun.cheng.39019/musacode/ck-notes-and-src-codes/RL-code/verl_musakernel"
+  #VLLM_WORKER_MULTIPROC_METHOD: spawn
+  #VLLM_LOGGING_LEVEL: DEBUG
+  #MUSA_LAUNCH_BLOCKING: '1'
+  #MCCL_DEBUG: INFO
+  #MCCL_DEBUG_SUBSYS: ALL
+  #VLLM_TRACE_FUNCTION: '1'

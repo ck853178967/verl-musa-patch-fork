@@ -1,0 +1,1705 @@
+diff --git a/examples/grpo_trainer/run_deepseek7b_llm.sh b/examples/grpo_trainer/run_deepseek7b_llm.sh
+index af9204ab..45ec4c52 100644
+--- a/examples/grpo_trainer/run_deepseek7b_llm.sh
++++ b/examples/grpo_trainer/run_deepseek7b_llm.sh
+@@ -24,7 +24,7 @@ python3 -m verl.trainer.main_ppo \
+     actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=160 \
+     actor_rollout_ref.rollout.tensor_model_parallel_size=2 \
+     actor_rollout_ref.rollout.name=vllm \
+-    actor_rollout_ref.rollout.gpu_memory_utilization=0.6 \
++    actor_rollout_ref.rollout.gpu_memory_utilization=0.5 \
+     actor_rollout_ref.rollout.n=5 \
+     actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=160 \
+     actor_rollout_ref.ref.fsdp_config.param_offload=True \
+diff --git a/examples/grpo_trainer/run_qwen2-7b_math.sh b/examples/grpo_trainer/run_qwen2-7b_math.sh
+index f4e6ec40..c99a338b 100644
+--- a/examples/grpo_trainer/run_qwen2-7b_math.sh
++++ b/examples/grpo_trainer/run_qwen2-7b_math.sh
+@@ -1,13 +1,32 @@
+ set -x
+ 
++export CUDA_DEVICE_MAX_CONNECTIONS=1 # For megatron communication/computation overlapping
++export OMP_NUM_THREADS=4
++export MUSA_VISIBLE_DEVICES='0,1,2,3,4,5,6,7'
++export MUSA_EXECUTION_TIMEOUT=3200000
++export ACCELERATOR_BACKEND="musa"
++export MCCL_PROTOS=2
++export MCCL_CHECK_POINTERS=0
++export CUDA_DEVICE_MAX_CONNECTIONS=1
+ 
+-gsm8k_train_path=$HOME/data/gsm8k/train.parquet
+-gsm8k_test_path=$HOME/data/gsm8k/test.parquet
+-math_train_path=$HOME/data/math/train.parquet
+-math_test_path=$HOME/data/math/test.parquet
++export ACCELERATE_USE_FSDP=1
++export FSDP_CPU_RAM_EFFICIENT_LOADING=1
++export VERL_LOGGING_LEVEL=INFO
++export HYDRA_FULL_ERROR=1
++#export MUSA_USERQ=1
++export MUSA_PATCH_PATH=/data/kechun/verl_pro/verl-musa-patch
++MEGATRON_PATH=../Megatron-LM
+ 
+-train_files="['$gsm8k_train_path', '$math_train_path']"
+-test_files="['$gsm8k_test_path', '$math_test_path']"
++train_files=/data/kechun/verl_pro/verl-musa-patch/examples/data/dapo_train_16k.parquet
++test_files=/data/kechun/verl_pro/verl-musa-patch/examples/data/dapo_val_1k.parquet
++
++model=/data/kechun/verl_pro/verl-musa-patch/examples/models/Qwen2___5-7B-Instruct
++#model=/data/kechun/verl_pro/OpenRLHF/musa_examples/DeepSeek-R1-Distill-Qwen-7B
++#model=/data/kechun/verl_pro/Qwen2___5-0___5B-Instruct
++
++SCRIPT_PATH=$(readlink -f "$0")
++SCRIPT_DIR=$(dirname "$SCRIPT_PATH")
++CONFIG_PATH="${SCRIPT_DIR}/config"
+ 
+ python3 -m verl.trainer.main_ppo \
+     algorithm.adv_estimator=grpo \
+diff --git a/requirements.txt b/requirements.txt
+index 16202234..5f7b5ae5 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -24,4 +24,7 @@ uvicorn
+ fastapi
+ latex2sympy2_extended
+ math_verify
+-tensorboard
+\ No newline at end of file
++tensorboard
++omegaconf
++hydra-core
++codetiming
+\ No newline at end of file
+diff --git a/scripts/converter_hf_to_mcore.py b/scripts/converter_hf_to_mcore.py
+index b14eb932..c9fee390 100644
+--- a/scripts/converter_hf_to_mcore.py
++++ b/scripts/converter_hf_to_mcore.py
+@@ -424,7 +424,7 @@ def convert_hf_to_mcore(hf_model_path, output_path, use_cpu_initialization=False
+         os.environ["MASTER_ADDR"] = "localhost"
+         os.environ["MASTER_PORT"] = "12355"
+ 
+-    torch.distributed.init_process_group("nccl")
++    torch.distributed.init_process_group("mccl")
+ 
+     rank = dist.get_rank()
+     local_rank = os.getenv("LOCAL_RANK", 0)
+@@ -550,12 +550,26 @@ def convert_hf_to_mcore(hf_model_path, output_path, use_cpu_initialization=False
+ 
+     # save megatron model
+     if len(os.listdir(output_path)) == 0:
++        print('saving')
+         dist_checkpointing.save(megatron_state_dict, output_path, sharded_strategy=None, async_sharded_save=False)
+     if test:
+         test_conversion(megatron_model_provider, tfconfig, output_path, model)
+ 
+ 
+ if __name__ == "__main__":
++    
++    def apply_global_patch():
++        import os
++        import sys
++        if os.getenv("ACCELERATOR_BACKEND", "musa") == "musa":
++            musa_patch_path = os.getenv('MUSA_PATCH_PATH','/data/kechun/0807/verl-musa-patch/')
++            sys.path.append(musa_patch_path)
++            import musa_patch    
++        else:
++            print('skip musa patch')
++
++    apply_global_patch()
++        
+     args = _init_args()
+     convert_hf_to_mcore(
+         args.hf_model_path, args.output_path, args.use_cpu_initialization, args.test, args.trust_remote_code
+diff --git a/verl/models/mcore/config_converter.py b/verl/models/mcore/config_converter.py
+index 9daf550c..71250e68 100644
+--- a/verl/models/mcore/config_converter.py
++++ b/verl/models/mcore/config_converter.py
+@@ -360,6 +360,86 @@ def hf_to_mcore_config_dpskv3(
+     return transformer_config
+ 
+ 
++def hf_to_mcore_config_dpskv2(
++    hf_config: PretrainedConfig, dtype: torch.dtype, **override_transformer_config_kwargs
++) -> MLATransformerConfig:
++    # DeepseekV2ForCausalLM
++    from megatron.core.transformer.enums import AttnBackend
++
++    from .patch_v012 import apply_patch
++
++    #apply_patch()
++
++    mla_rope_config = {
++        "beta_fast": 32,
++        "beta_slow": 1,
++        "factor": 40,
++        "mscale": 0.707,
++        "mscale_all_dim": 0.707,
++        "original_max_position_embeddings": 4096,
++        "type": "yarn",
++    }
++    if "rope_scaling" in hf_config and hf_config.rope_scaling is not None:
++        mla_rope_config.update(hf_config.rope_scaling)
++    moe_layer_freq = [1] * hf_config.num_hidden_layers
++    for i in range(min(hf_config.first_k_dense_replace, hf_config.num_hidden_layers)):
++        moe_layer_freq[i] = 0
++
++    # disable MTP and quantization for now
++    if "num_nextn_predict_layers" in hf_config:
++        assert hf_config.num_nextn_predict_layers == 0, (
++            "MTP is not supported for now, please modify the config.json to set num_nextn_predict_layers to 0"
++        )
++    assert "quantization_config" not in hf_config or not hf_config.quantization_config, (
++        "quantization is not supported for now, please modify the config.json to remove quantization_config"
++    )
++
++    args: dict = _get_mla_transformer_config(
++        hf_config=hf_config,
++        mla_rope_config=mla_rope_config,
++        dtype=dtype,
++        # Additional parameters
++        use_cpu_initialization=False,
++        add_bias_linear=False,
++        attention_backend=AttnBackend.fused,
++        qk_layernorm=True,
++        # Standard MoE parameters
++        moe_ffn_hidden_size=hf_config.moe_intermediate_size,
++        moe_token_dispatcher_type="alltoall",
++        moe_router_bias_update_rate=0.001,
++        moe_router_enable_expert_bias=False,
++        moe_router_topk=hf_config.num_experts_per_tok,
++        num_moe_experts=hf_config.n_routed_experts,
++        moe_shared_expert_intermediate_size=hf_config.moe_intermediate_size * hf_config.n_shared_experts,
++        moe_aux_loss_coeff=getattr(hf_config, "aux_loss_alpha", 0.001),
++        moe_router_load_balancing_type="seq_aux_loss",
++        moe_shared_expert_overlap=False,
++        # moe_permute_fusion=True, # need TE 2.1+
++        moe_grouped_gemm=False,
++        moe_router_score_function="softmax",
++        moe_router_pre_softmax=True,
++        moe_router_topk_scaling_factor=hf_config.routed_scaling_factor,
++        moe_layer_freq=moe_layer_freq,
++        # mcore 0.12 moe
++        moe_router_dtype="fp64",
++        disable_bf16_reduced_precision_matmul=True,
++        # Other optimizations
++        # deallocate_pipeline_outputs=True,
++        # gradient_accumulation_fusion=True,
++        persist_layer_norm=True,
++        bias_activation_fusion=True,
++        bias_dropout_fusion=True,
++    )
++    # override_transformer_config_kwargs as kwargs shall never be none
++    args.update(override_transformer_config_kwargs)
++    transformer_config = check_and_construct_configs(args, MLATransformerConfig)
++    # MTP
++    if "num_nextn_predict_layers" in hf_config:
++        transformer_config.mtp_num_layers = hf_config.num_nextn_predict_layers
++        transformer_config.mtp_loss_scaling_factor = 0.1
++
++    return transformer_config
++
+ def hf_to_mcore_config_qwen2_5_vl(
+     hf_config: PretrainedConfig, dtype: torch.dtype, **override_transformer_config_kwargs
+ ) -> TransformerConfig:
+diff --git a/verl/models/mcore/model_forward.py b/verl/models/mcore/model_forward.py
+index e70e11f4..38d73e02 100644
+--- a/verl/models/mcore/model_forward.py
++++ b/verl/models/mcore/model_forward.py
+@@ -18,6 +18,7 @@ from verl.utils.megatron_utils import unwrap_model
+ 
+ from .util import postprocess_packed_seqs, preprocess_packed_seqs, recover_left_padding, remove_left_padding
+ 
++import torch
+ 
+ def gptmodel_forward(
+     model,
+@@ -34,9 +35,18 @@ def gptmodel_forward(
+     """Default forward pass for GPT models with optional sequence packing."""
+     pre_process = unwrap_model(model).pre_process
+     post_process = unwrap_model(model).post_process
++    #HACK: musa flash-attn don't support verlen pakcing now
++    support_varlen = False
+     if pack_seqs:
+         batch_size, seq_len = attention_mask.shape[:2]
+-        input_ids_rmpad, packed_seq_params = preprocess_packed_seqs(input_ids, attention_mask, pre_process=pre_process)
++        
++        if not support_varlen:
++            #new_input_ids, attention_mask_r, new_position_ids = remove_left_padding(input_ids, attention_mask, position_ids, sequence_parallel, pre_process=pre_process)
++            attention_mask_ = torch.full_like(attention_mask, True)
++            input_ids_rmpad, packed_seq_params = preprocess_packed_seqs(input_ids, attention_mask_, pre_process=pre_process)
++        else:
++            input_ids_rmpad, packed_seq_params = preprocess_packed_seqs(input_ids, attention_mask, pre_process=pre_process)
++            
+         input_ids_rmpad = input_ids_rmpad.contiguous()
+         output_orig = model(
+             input_ids=input_ids_rmpad,
+@@ -46,13 +56,13 @@ def gptmodel_forward(
+         )
+         if post_process and logits_processor is not None:
+             args = {
+-                k: preprocess_packed_seqs(v, attention_mask, pre_process=True)[0]
++                k: preprocess_packed_seqs(v, attention_mask_, pre_process=True)[0]
+                 for k, v in logits_processor_args.items()
+             }
+             output_dict = logits_processor(output_orig, **args)
+             output = {
+                 k: postprocess_packed_seqs(
+-                    v, packed_seq_params, attention_mask, batch_size, seq_len, post_process=post_process
++                    v, packed_seq_params, attention_mask_, batch_size, seq_len, post_process=post_process
+                 )
+                 for k, v in output_dict.items()
+             }
+diff --git a/verl/models/mcore/model_forward_fused.py b/verl/models/mcore/model_forward_fused.py
+index 7c9189aa..4c6fdf6e 100644
+--- a/verl/models/mcore/model_forward_fused.py
++++ b/verl/models/mcore/model_forward_fused.py
+@@ -20,7 +20,7 @@ from typing import Optional
+ import torch
+ from megatron.core import parallel_state
+ from megatron.core.config_logger import has_config_logger_enabled, log_config_to_disk
+-from megatron.core.inference.contexts import BaseInferenceContext
++#from megatron.core.inference.contexts import BaseInferenceContext
+ from megatron.core.models.gpt.gpt_model import GPTModel
+ from megatron.core.packed_seq_params import PackedSeqParams
+ from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
+@@ -31,7 +31,9 @@ from verl.utils.kernel.linear_cross_entropy import linear_cross_entropy
+ from verl.utils.megatron_utils import unwrap_model
+ from verl.utils.model import CausalLMOutputForPPO
+ 
+-from .qwen2_5_vl.model import Qwen2_5VLModel
++#from .qwen2_5_vl.model import Qwen2_5VLModel
++Qwen2_5VLModel = None
++BaseInferenceContext=None
+ from .util import postprocess_packed_seqs_for_dict_output
+ 
+ 
+diff --git a/verl/models/mcore/model_initializer.py b/verl/models/mcore/model_initializer.py
+index 49a30bc9..9e163e2a 100644
+--- a/verl/models/mcore/model_initializer.py
++++ b/verl/models/mcore/model_initializer.py
+@@ -18,7 +18,7 @@
+ import inspect
+ from abc import ABC, abstractmethod
+ 
+-from megatron.core.models.gpt.gpt_layer_specs import get_gpt_decoder_block_spec, get_gpt_mtp_block_spec
++from megatron.core.models.gpt.gpt_layer_specs import get_gpt_decoder_block_spec#, get_gpt_mtp_block_spec
+ from megatron.core.models.gpt.gpt_model import GPTModel
+ 
+ from .config_converter import PretrainedConfig, TransformerConfig
+@@ -82,7 +82,7 @@ class BaseModelInitializer(ABC):
+             position_embedding_type="rope",
+             rotary_base=self.hf_config.rope_theta,
+             **rope_scaling_args,
+-            mtp_block_spec=mtp_block_spec,
++            #mtp_block_spec=mtp_block_spec,
+             **({} if not self.has_vp_stage else {"vp_stage": vp_stage}),
+         )
+ 
+@@ -202,6 +202,41 @@ class DeepseekV3Model(BaseModelInitializer):
+                     layer.mlp.router.weight.requires_grad = False
+         return model
+ 
++class DeepseekV2Model(BaseModelInitializer):
++    """Initializer for DeepseekV2 models."""
++
++    def get_transformer_layer_spec(self, vp_stage=None):
++        extra_kwargs = {} if not self.has_vp_stage else {"vp_stage": vp_stage}
++        transformer_layer_spec = get_gpt_decoder_block_spec(self.tfconfig, use_transformer_engine=True, **extra_kwargs)
++        return transformer_layer_spec
++
++    def get_rope_scaling_args(self) -> dict:
++        """Get rope scaling args."""
++        rope_scaling_args = {}
++        return rope_scaling_args
++
++    def initialize(
++        self,
++        **kwargs,
++    ):
++        vp_stage = kwargs.get("vp_stage", None)
++        freeze_moe_router = kwargs.get("freeze_moe_router", True)
++        if freeze_moe_router:
++            self.tfconfig.moe_router_load_balancing_type = "none"
++        # MTP
++        # if self.tfconfig.mtp_num_layers is not None and self.tfconfig.mtp_num_layers > 0:
++        #     transformer_layer_spec = self.get_transformer_layer_spec(vp_stage=vp_stage)
++        #     mtp_block_spec = get_gpt_mtp_block_spec(
++        #         self.tfconfig, transformer_layer_spec, use_transformer_engine=True, vp_stage=vp_stage
++        #     )
++        #     kwargs["mtp_block_spec"] = mtp_block_spec
++
++        model = super().initialize(**kwargs)
++        if freeze_moe_router:
++            for layer in model.decoder.layers:
++                if hasattr(layer.mlp, "router"):
++                    layer.mlp.router.weight.requires_grad = False
++        return model
+ 
+ class Qwen25VLModel(BaseModelInitializer):
+     """Initializer for Qwen2.5 VL models."""
+diff --git a/verl/models/mcore/registry.py b/verl/models/mcore/registry.py
+index 23f01e8b..28f7fbf2 100644
+--- a/verl/models/mcore/registry.py
++++ b/verl/models/mcore/registry.py
+@@ -32,6 +32,7 @@ from .config_converter import (
+     hf_to_mcore_config_qwen2_5_vl,
+     hf_to_mcore_config_qwen2moe,
+     hf_to_mcore_config_qwen3moe,
++    hf_to_mcore_config_dpskv2
+ )
+ from .model_forward import (
+     gptmodel_forward,
+@@ -49,6 +50,7 @@ from .model_initializer import (
+     Qwen2MoEModel,
+     Qwen3MoEModel,
+     Qwen25VLModel,
++    DeepseekV2Model
+ )
+ from .weight_converter import (
+     McoreToHFWeightConverterDense,
+@@ -57,6 +59,7 @@ from .weight_converter import (
+     McoreToHFWeightConverterQwen2_5_VL,
+     McoreToHFWeightConverterQwen2Moe,
+     McoreToHFWeightConverterQwen3Moe,
++    McoreToHFWeightConverterDpskv2
+ )
+ 
+ 
+@@ -70,6 +73,7 @@ class SupportedModel(Enum):
+     LLAMA4 = "Llama4ForConditionalGeneration"  # not tested
+     QWEN3 = "Qwen3ForCausalLM"  # tested
+     QWEN3_MOE = "Qwen3MoeForCausalLM"  # not tested
++    DEEPSEEK_V2 = "DeepseekV2ForCausalLM"
+ 
+ 
+ # Registry for model configuration converters
+@@ -84,6 +88,7 @@ MODEL_CONFIG_CONVERTER_REGISTRY: dict[SupportedModel, Callable[[PretrainedConfig
+     SupportedModel.QWEN3: hf_to_mcore_config_dense,
+     SupportedModel.QWEN3_MOE: hf_to_mcore_config_qwen3moe,
+     SupportedModel.QWEN2_5_VL: hf_to_mcore_config_qwen2_5_vl,
++    SupportedModel.DEEPSEEK_V2: hf_to_mcore_config_dpskv2,
+ }
+ 
+ # Registry for model initializers
+@@ -98,6 +103,7 @@ MODEL_INITIALIZER_REGISTRY: dict[SupportedModel, type[BaseModelInitializer]] = {
+     SupportedModel.QWEN3: DenseModel,
+     SupportedModel.QWEN3_MOE: Qwen3MoEModel,
+     SupportedModel.QWEN2_5_VL: Qwen25VLModel,
++    SupportedModel.DEEPSEEK_V2: DeepseekV2Model,
+ }
+ 
+ # Registry for model forward functions
+@@ -112,7 +118,7 @@ MODEL_FORWARD_REGISTRY: dict[SupportedModel, Callable] = {
+     SupportedModel.QWEN3: gptmodel_forward,
+     SupportedModel.QWEN3_MOE: gptmodel_forward,
+     SupportedModel.QWEN2_5_VL: gptmodel_forward_qwen2_5_vl,
+-    SupportedModel.DEEPSEEK_V3: gptmodel_forward,
++    SupportedModel.DEEPSEEK_V2: gptmodel_forward,
+ }
+ 
+ # Registry for model forward functions
+@@ -127,7 +133,7 @@ MODEL_FORWARD_FUSED_REGISTRY: dict[SupportedModel, Callable] = {
+     SupportedModel.QWEN3: fused_forward_gptmodel,
+     SupportedModel.QWEN3_MOE: fused_forward_gptmodel,
+     SupportedModel.QWEN2_5_VL: fused_forward_qwen2_5_vl,
+-    SupportedModel.DEEPSEEK_V3: fused_forward_gptmodel,
++    SupportedModel.DEEPSEEK_V2: fused_forward_gptmodel,
+ }
+ 
+ # Registry for model weight converters
+@@ -140,6 +146,7 @@ MODEL_WEIGHT_CONVERTER_REGISTRY: dict[SupportedModel, type] = {
+     SupportedModel.QWEN3: McoreToHFWeightConverterDense,
+     SupportedModel.QWEN3_MOE: McoreToHFWeightConverterQwen3Moe,
+     SupportedModel.QWEN2_5_VL: McoreToHFWeightConverterQwen2_5_VL,
++    SupportedModel.DEEPSEEK_V2: McoreToHFWeightConverterDpskv2,
+ }
+ 
+ 
+diff --git a/verl/models/mcore/saver.py b/verl/models/mcore/saver.py
+index 2a954b24..adfdf777 100644
+--- a/verl/models/mcore/saver.py
++++ b/verl/models/mcore/saver.py
+@@ -490,6 +490,8 @@ def merge_megatron_ckpt_gptmodel_qwen2_5_vl(
+ def merge_megatron_ckpt_gptmodel_dpskv3(wrapped_models, config, dtype, is_value_model=False, tie_word_embeddings=False):
+     raise NotImplementedError("merge_megatron_ckpt_gptmodel_dpskv3 is not implemented")
+ 
++def merge_megatron_ckpt_gptmodel_dpskv2(wrapped_models, config, dtype, is_value_model=False, tie_word_embeddings=False):
++    raise NotImplementedError("merge_megatron_ckpt_gptmodel_dpskv3 is not implemented")
+ 
+ def merge_megatron_ckpt_gptmodel_mixtral(
+     wrapped_models, config, dtype, is_value_model=False, tie_word_embeddings=False
+diff --git a/verl/models/mcore/weight_converter.py b/verl/models/mcore/weight_converter.py
+index 791513f3..3c42a21f 100644
+--- a/verl/models/mcore/weight_converter.py
++++ b/verl/models/mcore/weight_converter.py
+@@ -418,6 +418,170 @@ class McoreToHFWeightConverterDpskv3(McoreToHFWeightConverterBase):
+         else:
+             raise NotImplementedError(f"Unsupported parameter name: {name}")
+ 
++class McoreToHFWeightConverterDpskv2(McoreToHFWeightConverterBase):
++    def _convert_attention_param(self, name: str, params: list[torch.Tensor]) -> tuple[list[str], list[torch.Tensor]]:
++        # mcore
++        # 'decoder.layers.0.input_layernorm.weight'
++        # 'decoder.layers.0.self_attention.linear_proj.weight'
++        # 'decoder.layers.0.self_attention.linear_q_proj.weight'
++        # 'decoder.layers.0.self_attention.linear_kv_down_proj.weight'
++        # 'decoder.layers.0.self_attention.linear_kv_up_proj.layer_norm_weight'
++        # 'decoder.layers.0.self_attention.linear_kv_up_proj.weight'
++        # 'decoder.layers.0.self_attention.linear_q_down_proj.weight'
++        # 'decoder.layers.0.self_attention.linear_q_up_proj.weight'
++        # 'decoder.layers.0.self_attention.linear_q_up_proj.layer_norm_weight'
++        # hf
++        # 'model.layers.0.input_layernorm.weight'
++        # 'model.layers.0.self_attn.o_proj.weight'
++        # 'model.layers.0.self_attn.q_proj.weight'
++        # 'model.layers.0.self_attn.kv_a_proj_with_mqa.weight'
++        # 'model.layers.0.self_attn.kv_a_layernorm.weight'
++        # 'model.layers.0.self_attn.kv_b_proj.weight'
++        # 'model.layers.0.self_attn.q_a_proj.weight'
++        # 'model.layers.0.self_attn.q_b_proj.weight'
++        # 'model.layers.0.self_attn.q_a_layernorm.weight'
++        name_map_after_layer = {
++            "input_layernorm.weight": "input_layernorm.weight",
++            "self_attention.linear_proj.weight": "self_attn.o_proj.weight",
++            "self_attention.linear_q_proj.weight": "self_attn.q_proj.weight",
++            "self_attention.linear_kv_down_proj.weight": "self_attn.kv_a_proj_with_mqa.weight",
++            "self_attention.linear_kv_up_proj.layer_norm_weight": "self_attn.kv_a_layernorm.weight",
++            "self_attention.linear_kv_up_proj.weight": "self_attn.kv_b_proj.weight",
++            "self_attention.linear_q_down_proj.weight": "self_attn.q_a_proj.weight",
++            "self_attention.linear_q_up_proj.weight": "self_attn.q_b_proj.weight",
++            "self_attention.linear_q_up_proj.layer_norm_weight": "self_attn.q_a_layernorm.weight",
++        }
++        assert len(params) == 1
++        convert_names = []
++        layer_number = name.split(".")[2]
++        name_after_layer = name.split(f".{layer_number}.")[1]
++        convert_names.append(f"model.layers.{layer_number}.{name_map_after_layer[name_after_layer]}")
++        return convert_names, params
++
++    def _convert_mlp_param(self, name: str, params: list[torch.Tensor]) -> tuple[list[str], list[torch.Tensor]]:
++        # mcore dense
++        # 'decoder.layers.0.mlp.linear_fc1.layer_norm_weight'
++        # 'decoder.layers.0.mlp.linear_fc2.weight'
++        # 'decoder.layers.0.mlp.linear_fc1.weight'
++        #       ---
++        # 'decoder.layers.1.mlp.shared_experts.linear_fc1.weight'
++        #       ---
++        # 'decoder.layers.1.mlp.shared_experts.linear_fc2.weight'
++        # hf dense
++        # 'model.layers.0.post_attention_layernorm.weight'
++        # 'model.layers.0.mlp.down_proj.weight'
++        # 'model.layers.0.mlp.gate_proj.weight'
++        # 'model.layers.0.mlp.up_proj.weight'
++        # 'model.layers.1.mlp.shared_experts.gate_proj.weight'
++        # 'model.layers.1.mlp.shared_experts.up_proj.weight'
++        # 'model.layers.1.mlp.shared_experts.down_proj.weight'
++
++        # mcore moe
++        # 'decoder.layers.1.pre_mlp_layernorm.weight'
++        # 'decoder.layers.1.mlp.router.weight'
++        # 'decoder.layers.1.mlp.router.expert_bias'
++        # 'decoder.layers.1.mlp.experts.linear_fc1.weight0'
++        #       ---
++        # 'decoder.layers.1.mlp.experts.linear_fc2.weight0'
++        # hf moe
++        # 'model.layers.1.post_attention_layernorm.weight'
++        # 'model.layers.1.mlp.gate.weight'
++        # 'model.layers.1.mlp.gate.e_score_correction_bias'
++        # 'model.layers.1.mlp.experts.0.gate_proj.weight'
++        # 'model.layers.1.mlp.experts.0.up_proj.weight'
++        # 'model.layers.1.mlp.experts.0.down_proj.weight'
++ 
++        name_map_after_layer = {
++            "mlp.linear_fc1.layer_norm_weight": "post_attention_layernorm.weight",
++            "mlp.linear_fc2.weight": "mlp.down_proj.weight",
++            "mlp.shared_experts.linear_fc2.weight": "mlp.shared_experts.down_proj.weight",
++            "mlp.linear_fc1.weight": ["mlp.gate_proj.weight", "mlp.up_proj.weight"],
++            "mlp.shared_experts.linear_fc1.weight": [
++                "mlp.shared_experts.gate_proj.weight",
++                "mlp.shared_experts.up_proj.weight",
++            ],
++            "pre_mlp_layernorm.weight": "post_attention_layernorm.weight",
++            "mlp.router.weight": "mlp.gate.weight",
++            "mlp.router.expert_bias": "mlp.gate.e_score_correction_bias",
++        }
++        convert_names = []
++        layer_number = name.split(".")[2]
++        name_after_layer = name.split(f".{layer_number}.")[1]
++        if name_after_layer in name_map_after_layer:
++            mapped_name = name_map_after_layer[name_after_layer]
++            if isinstance(mapped_name, list):
++                assert len(params) == len(mapped_name)
++                for one in mapped_name:
++                    convert_names.append(f"model.layers.{layer_number}.{one}")
++            else:
++                assert len(params) == 1
++                convert_names.append(f"model.layers.{layer_number}.{mapped_name}")
++        else:
++            #decoder.layers.1.mlp.experts.local_experts.2.linear_fc1.weight
++            if "mlp.experts.local_experts" in name and 'linear_fc1.weight' in name :
++                expert_id = name.split("local_experts.")[-1][0]
++                convert_names.append(f"model.layers.{layer_number}.mlp.experts.{expert_id}.gate_proj.weight")
++                convert_names.append(f"model.layers.{layer_number}.mlp.experts.{expert_id}.up_proj.weight")
++                assert len(params) == 2
++            elif "mlp.experts.local_experts" in name and 'linear_fc2.weight' in name :
++                expert_id = name.split("local_experts.")[-1][0]
++                convert_names.append(f"model.layers.{layer_number}.mlp.experts.{expert_id}.down_proj.weight")
++                assert len(params) == 1
++            else:
++                raise NotImplementedError(f"Unsupported parameter name: {name}")
++            
++            # if "mlp.experts.linear_fc1.weight" in name:
++            #     expert_id = name.split("weight")[-1]
++            #     convert_names.append(f"model.layers.{layer_number}.mlp.experts.{expert_id}.gate_proj.weight")
++            #     convert_names.append(f"model.layers.{layer_number}.mlp.experts.{expert_id}.up_proj.weight")
++            #     assert len(params) == 2
++            # elif "mlp.experts.linear_fc2.weight" in name:
++            #     expert_id = name.split("weight")[-1]
++            #     convert_names.append(f"model.layers.{layer_number}.mlp.experts.{expert_id}.down_proj.weight")
++            #     assert len(params) == 1
++            # else:
++            #     raise NotImplementedError(f"Unsupported parameter name: {name}")
++
++        return convert_names, params
++
++    def _convert_mtp_param(self, name: str, params: list[torch.Tensor]) -> tuple[list[str], list[torch.Tensor]]:
++        assert self.mcore_config.mtp_num_layers == 1, "only support one mtp layer for now"
++        assert self.mcore_config.num_layers == 61, "only support 61 layers for now"
++        direct_name_mapping = {
++            "mtp.layers.0.enorm.weight": "model.layers.61.enorm.weight",
++            "mtp.layers.0.hnorm.weight": "model.layers.61.hnorm.weight",
++            "mtp.layers.0.eh_proj.weight": "model.layers.61.eh_proj.weight",
++            "mtp.layers.0.final_layernorm.weight": "model.layers.61.shared_head.norm.weight",
++        }
++        if name in direct_name_mapping:
++            return [direct_name_mapping[name]], [params[0]]
++        assert "mtp.layers.0.transformer_layer" in name, "only support transformer layer for now"
++        # use proxy name to convert
++        proxy_name = name.replace("mtp.layers.0.transformer_layer", "decoder.layers.61")
++        if "self_attention" in proxy_name or "input_layernorm.weight" in proxy_name:
++            convert_names, params = self._convert_attention_param(proxy_name, params)
++        elif "mlp" in proxy_name:
++            convert_names, params = self._convert_mlp_param(proxy_name, params)
++        else:
++            raise NotImplementedError(f"Unsupported parameter name: {name}")
++        return convert_names, params
++
++    def convert_param(self, name: str, params_one_group: list[torch.Tensor]) -> tuple[list[str], list[torch.Tensor]]:
++        direct_name_mapping = {
++            "embedding.word_embeddings.weight": "model.embed_tokens.weight",
++            "decoder.final_layernorm.weight": "model.norm.weight",
++            "output_layer.weight": "lm_head.weight",
++        }
++        if name in direct_name_mapping:
++            return [direct_name_mapping[name]], [params_one_group[0]]
++        if "mtp" in name:
++            return self._convert_mtp_param(name, params_one_group)
++        elif "self_attention" in name or "input_layernorm.weight" in name:
++            return self._convert_attention_param(name, params_one_group)
++        elif "mlp" in name:
++            return self._convert_mlp_param(name, params_one_group)
++        else:
++            raise NotImplementedError(f"Unsupported parameter name: {name}")
+ 
+ class McoreToHFWeightConverterMixtral(McoreToHFWeightConverterDense):
+     def _convert_mlp_param(self, name: str, params: list[torch.Tensor]) -> tuple[list[str], list[torch.Tensor]]:
+diff --git a/verl/models/weight_loader_registry.py b/verl/models/weight_loader_registry.py
+index 8aa3bc71..8ae048c3 100644
+--- a/verl/models/weight_loader_registry.py
++++ b/verl/models/weight_loader_registry.py
+@@ -36,6 +36,7 @@ def get_weight_saver(arch: str):
+         merge_megatron_ckpt_gptmodel_mixtral,
+         merge_megatron_ckpt_gptmodel_qwen2_5_vl,
+         merge_megatron_ckpt_gptmodel_qwen_moe,
++        merge_megatron_ckpt_gptmodel_dpskv2
+     )
+ 
+     _MODEL_WEIGHT_MEGATRON_SAVER_REGISTRY = {
+@@ -47,6 +48,7 @@ def get_weight_saver(arch: str):
+         "DeepseekV3ForCausalLM": merge_megatron_ckpt_gptmodel_dpskv3,
+         "Qwen3ForCausalLM": merge_megatron_ckpt_gptmodel,
+         "Qwen3MoeForCausalLM": merge_megatron_ckpt_gptmodel_qwen_moe,
++        "DeepseekV2ForCausalLM": merge_megatron_ckpt_gptmodel_dpskv2,
+     }
+     if arch in _MODEL_WEIGHT_MEGATRON_SAVER_REGISTRY:
+         return _MODEL_WEIGHT_MEGATRON_SAVER_REGISTRY[arch]
+diff --git a/verl/single_controller/base/worker.py b/verl/single_controller/base/worker.py
+index 4c6d87d5..414089de 100644
+--- a/verl/single_controller/base/worker.py
++++ b/verl/single_controller/base/worker.py
+@@ -94,7 +94,32 @@ class Worker(WorkerHelper):
+         # when decorator @ray.remote applies, __new__ will be called while we don't want to apply _configure_before_init
+         if None not in [rank, worker_group_prefix] and "ActorClass(" not in cls.__name__:
+             instance._configure_before_init(f"{worker_group_prefix}_register_center", int(rank))
+-
++            
++        def apply_global_patch():
++            import os
++            import sys
++            if os.getenv("ACCELERATOR_BACKEND", "musa") == "musa" and os.getenv('MUSA_PATCH_PATH','') != '':
++                musa_patch_path = os.getenv('MUSA_PATCH_PATH','')
++                sys.path.append(musa_patch_path)
++                import musa_patch    
++            else:
++                print('skip musa patch')
++
++        apply_global_patch()
++        
++        def set_random_seed(seed):
++            import torch
++            import random
++            import numpy as np
++            from transformers import set_seed
++            if seed is not None:
++                set_seed(seed)
++                random.seed(seed)
++                np.random.seed(seed)
++                torch.manual_seed(seed)
++                torch.musa.manual_seed_all(seed)
++                print(f'setting random seed {seed}')
++        set_random_seed(0)
+         return instance
+ 
+     def _register_dispatch_collect_info(self, mesh_name: str, dp_rank: int, is_collect: bool):
+diff --git a/verl/trainer/fsdp_sft_trainer.py b/verl/trainer/fsdp_sft_trainer.py
+index ca018fb4..1aa4eab7 100644
+--- a/verl/trainer/fsdp_sft_trainer.py
++++ b/verl/trainer/fsdp_sft_trainer.py
+@@ -47,7 +47,7 @@ from verl.utils.checkpoint.checkpoint_manager import find_latest_ckpt_path, get_
+ from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
+ from verl.utils.dataset import SFTDataset
+ from verl.utils.dataset.multiturn_sft_dataset import MultiTurnSFTDataset
+-from verl.utils.device import get_device_id, get_device_name, is_cuda_available, is_npu_available
++from verl.utils.device import get_device_id, get_device_name, is_cuda_available, is_npu_available, is_musa_avaiable
+ from verl.utils.distributed import destroy_global_process_group, initialize_global_process_group
+ from verl.utils.fs import copy_to_local
+ from verl.utils.fsdp_utils import (
+@@ -73,7 +73,7 @@ from verl.utils.ulysses import (
+ )
+ from verl.workers.sharding_manager.fsdp_ulysses import FSDPUlyssesShardingManager
+ 
+-if is_cuda_available:
++if is_cuda_available or is_musa_avaiable:
+     from flash_attn.bert_padding import index_first_axis, pad_input, rearrange, unpad_input
+ elif is_npu_available:
+     from transformers.integrations.npu_flash_attention import index_first_axis, pad_input, rearrange, unpad_input
+@@ -236,6 +236,7 @@ class FSDPSFTTrainer:
+                 torch_dtype=torch_dtype,
+                 attn_implementation="flash_attention_2",
+                 trust_remote_code=trust_remote_code,
++                device_map = 'musa'
+             )
+ 
+             if self.use_remove_padding or self.config.ulysses_sequence_parallel_size > 1:
+@@ -380,7 +381,7 @@ class FSDPSFTTrainer:
+                 shift_labels = shift_labels.view(-1)
+                 # Enable model parallelism
+                 shift_labels = shift_labels.to(shift_logits.device)
+-                loss = loss_fct(shift_logits, shift_labels)
++                loss = loss_fct(shift_logits.cpu(), shift_labels.cpu()).to(shift_logits.device)
+                 loss = loss * loss_mask.to(loss.device)
+             else:
+                 # IMPORTANT: We have a big assumption here, so we can shard the SAME sequence across SP ranks
+@@ -423,7 +424,7 @@ class FSDPSFTTrainer:
+                 # Compute loss locally then aggregate
+                 logits_rmpad = output.logits.squeeze(0)
+                 input_ids_rmpad_rolled = input_ids_rmpad_rolled.to(logits_rmpad.device)
+-                loss = loss_fct(logits_rmpad, input_ids_rmpad_rolled)
++                loss = loss_fct(logits_rmpad.cpu(), input_ids_rmpad_rolled.cpu()).to(input_ids_rmpad_rolled.device)
+                 # Gather and unpad for sequence parallelism
+                 loss = gather_outputs_and_unpad(loss, gather_dim=0, unpad_dim=0, padding_size=pad_size)
+ 
+diff --git a/verl/trainer/main_ppo.py b/verl/trainer/main_ppo.py
+index 3ed3739c..8f45194b 100644
+--- a/verl/trainer/main_ppo.py
++++ b/verl/trainer/main_ppo.py
+@@ -58,6 +58,7 @@ def run_ppo(config) -> None:
+         ray.init(
+             runtime_env=get_ppo_ray_runtime_env(),
+             num_cpus=config.ray_init.num_cpus,
++            num_gpus=8
+         )
+ 
+     # Create a remote instance of the TaskRunner class, and
+diff --git a/verl/trainer/ppo/ray_trainer.py b/verl/trainer/ppo/ray_trainer.py
+index e8ba7fb2..abf6ed10 100644
+--- a/verl/trainer/ppo/ray_trainer.py
++++ b/verl/trainer/ppo/ray_trainer.py
+@@ -403,6 +403,7 @@ class RayPPOTrainer:
+                 model_parallel_size * config.actor_rollout_ref.actor.megatron.context_parallel_size
+             )
+             minimal_bsz = megatron_dp * config.actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu
++            print('megatron_dp ',n_gpus,megatron_dp,model_parallel_size)
+         else:
+             minimal_bsz = n_gpus
+ 
+diff --git a/verl/utils/device.py b/verl/utils/device.py
+index ed85b0d5..be579cc4 100644
+--- a/verl/utils/device.py
++++ b/verl/utils/device.py
+@@ -27,7 +27,7 @@ def is_torch_npu_available() -> bool:
+ 
+ is_cuda_available = torch.cuda.is_available()
+ is_npu_available = is_torch_npu_available()
+-
++is_musa_avaiable  = torch.musa.is_available()
+ 
+ def get_visible_devices_keyword() -> str:
+     """Function that gets visible devices keyword name.
+@@ -43,10 +43,13 @@ def get_device_name() -> str:
+     Returns:
+         device
+     """
++    return 'musa'
+     if is_cuda_available:
+         device = "cuda"
+     elif is_npu_available:
+         device = "npu"
++    elif is_musa_avaiable:
++        device = 'musa'
+     else:
+         device = "cpu"
+     return device
+@@ -70,7 +73,10 @@ def get_device_id() -> int:
+     Returns:
+         device index
+     """
+-    return get_torch_device().current_device()
++    device = get_torch_device().current_device()
++    if type(device) == str:
++        device = int(device[-1])
++    return device
+ 
+ 
+ def get_nccl_backend() -> str:
+@@ -82,5 +88,7 @@ def get_nccl_backend() -> str:
+         return "nccl"
+     elif is_npu_available:
+         return "hccl"
++    elif is_musa_avaiable:
++        return 'mccl'
+     else:
+         raise RuntimeError(f"No available nccl backend found on device type {get_device_name()}.")
+diff --git a/verl/utils/flops_counter.py b/verl/utils/flops_counter.py
+index d61ca923..60495282 100644
+--- a/verl/utils/flops_counter.py
++++ b/verl/utils/flops_counter.py
+@@ -86,6 +86,8 @@ def get_device_flops(unit="T"):
+         flops = 354e12
+     elif "RTX 3070 Ti" in device_name:
+         flops = 21.75e12
++    elif '5000' in device_name:
++        flops = 458e12
+     flops_unit = unit_convert(flops, unit)
+     return flops_unit
+ 
+diff --git a/verl/utils/megatron_utils.py b/verl/utils/megatron_utils.py
+index 6bdd6bac..36b4e85e 100644
+--- a/verl/utils/megatron_utils.py
++++ b/verl/utils/megatron_utils.py
+@@ -124,6 +124,7 @@ def get_model(
+     # GPU allocation.
+     if transformer_config is None or (not transformer_config.use_cpu_initialization):
+         for model_module in model:
++            print('get_device_id()',get_device_id())
+             model_module.to(f"{get_device_name()}:{get_device_id()}")
+ 
+     # Fp16 conversion.
+diff --git a/verl/utils/profiler/profile.py b/verl/utils/profiler/profile.py
+index 21e944fe..791ae6eb 100644
+--- a/verl/utils/profiler/profile.py
++++ b/verl/utils/profiler/profile.py
+@@ -60,7 +60,7 @@ class Profiler:
+             self.prof = torch.profiler.profile(
+                 activities=[
+                     torch.profiler.ProfilerActivity.CPU,
+-                    torch.profiler.ProfilerActivity.CUDA,
++                    torch.profiler.ProfilerActivity.MUSA,
+                 ],
+                 schedule=torch.profiler.schedule(
+                     wait=max(self.tool_config.step_start - 1, 0),
+diff --git a/verl/utils/torch_functional.py b/verl/utils/torch_functional.py
+index df91ad77..4d86e0e9 100644
+--- a/verl/utils/torch_functional.py
++++ b/verl/utils/torch_functional.py
+@@ -34,6 +34,12 @@ try:
+     from flash_attn.ops.triton.cross_entropy import cross_entropy_loss
+ 
+     FLAH_ATTN_CROSS_ENTROPY_LOSS_AVAILABLE = True
++    
++    from verl.utils.device import is_npu_available,is_musa_avaiable
++    
++    if is_musa_avaiable:
++        FLAH_ATTN_CROSS_ENTROPY_LOSS_AVAILABLE = False
++    
+ except ImportError:
+     FLAH_ATTN_CROSS_ENTROPY_LOSS_AVAILABLE = False
+ 
+diff --git a/verl/workers/actor/dp_actor.py b/verl/workers/actor/dp_actor.py
+index 3318e9f7..ec1fd577 100644
+--- a/verl/workers/actor/dp_actor.py
++++ b/verl/workers/actor/dp_actor.py
+@@ -27,7 +27,7 @@ from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+ import verl.utils.torch_functional as verl_F
+ from verl import DataProto
+ from verl.trainer.ppo.core_algos import agg_loss, get_policy_loss_fn, kl_penalty
+-from verl.utils.device import get_device_id, get_device_name, is_cuda_available, is_npu_available
++from verl.utils.device import get_device_id, get_device_name, is_cuda_available, is_npu_available, is_musa_avaiable
+ from verl.utils.fsdp_utils import FSDPModule, fsdp2_clip_grad_norm_
+ from verl.utils.profiler import GPUMemoryLogger
+ from verl.utils.py_functional import append_to_dict
+@@ -37,7 +37,7 @@ from verl.utils.ulysses import gather_outputs_and_unpad, ulysses_pad, ulysses_pa
+ from verl.workers.actor import BasePPOActor
+ from verl.workers.config import ActorConfig
+ 
+-if is_cuda_available:
++if is_cuda_available or is_musa_avaiable:
+     from flash_attn.bert_padding import index_first_axis, pad_input, rearrange, unpad_input
+ elif is_npu_available:
+     from transformers.integrations.npu_flash_attention import index_first_axis, pad_input, rearrange, unpad_input
+@@ -106,6 +106,59 @@ class DataParallelPPOActor(BasePPOActor):
+                     multi_modal_inputs[key] = torch.cat(
+                         [inputs[key] for inputs in micro_batch["multi_modal_inputs"]], dim=0
+                     )
++        def remove_left_padding(
++            input_ids: torch.Tensor,
++            attention_mask: torch.Tensor,
++            position_ids: torch.Tensor,
++            pre_process: bool = True,
++        ):
++            """
++            Remove left padding from input_ids, attention_mask and position_ids
++            return new_input_ids, new_attention_mask, new_position_ids
++            """
++            assert attention_mask.ndim == 2
++            assert position_ids.ndim == 2
++            batch_size = input_ids.shape[0]
++            shape = list(input_ids.shape)  # batch_size, seq_len,...
++            seq_lens = attention_mask.sum(dim=1)
++            seq_len = seq_lens.max().item()
++            seq_len = input_ids.shape[1]
++            shape[1] = seq_len
++            if pre_process:
++                new_input_ids = torch.zeros(dtype=input_ids.dtype, device=input_ids.device, size=shape)
++            new_attention_mask = torch.zeros(dtype=attention_mask.dtype, device=attention_mask.device, size=(batch_size, seq_len))
++            new_position_ids = torch.zeros(dtype=position_ids.dtype, device=position_ids.device, size=(batch_size, seq_len))
++            for i in range(batch_size):
++                if pre_process:
++                    new_input_ids[i, : seq_lens[i]] = input_ids[i, attention_mask[i]==1]
++                new_attention_mask[i, : seq_lens[i]] = attention_mask[i, attention_mask[i]==1]
++                new_position_ids[i, : seq_lens[i]] = position_ids[i, attention_mask[i]==1]
++            if pre_process:
++                return new_input_ids, new_attention_mask, new_position_ids
++            else:
++                return input_ids, new_attention_mask, new_position_ids
++
++
++        def recover_left_padding(
++            result,
++            attention_mask: torch.Tensor,
++            original_attention_mask: torch.Tensor,
++            origin_seqlen: int,
++            post_process: bool = True,
++        ):
++            """
++            Recover left padding from result
++            return result
++            """
++            if not post_process:
++                return result
++            shape = list(result.shape)
++            batch_size = shape[0]
++            shape[1] = origin_seqlen
++            new_result = torch.zeros(dtype=result.dtype, device=result.device, size=shape)
++            for i in range(batch_size):
++                new_result[i, original_attention_mask[i] == 1] = result[i, attention_mask[i] == 1]
++            return new_result
+ 
+         with torch.autocast(device_type=self.device_name, dtype=torch.bfloat16):
+             input_ids = micro_batch["input_ids"]
+@@ -251,11 +304,12 @@ class DataParallelPPOActor(BasePPOActor):
+                 if self.use_fused_kernels:
+                     extra_args["temperature"] = temperature
+                     extra_args["return_dict"] = True
+-
++                
++                new_input_ids, new_attention_mask, new_position_ids = remove_left_padding(input_ids, attention_mask, position_ids)                                               
+                 output = self.actor_module(
+-                    input_ids=input_ids,
+-                    attention_mask=attention_mask,
+-                    position_ids=position_ids,
++                    input_ids=new_input_ids,
++                    attention_mask=new_attention_mask,
++                    position_ids=new_position_ids,
+                     **multi_modal_inputs,
+                     use_cache=False,
+                     **extra_args,
+@@ -267,7 +321,7 @@ class DataParallelPPOActor(BasePPOActor):
+ 
+                 else:
+                     logits = output.logits
+-
++                    logits = recover_left_padding(logits, new_attention_mask, attention_mask, seqlen)
+                     logits.div_(temperature)
+                     logits = logits[:, -response_length - 1 : -1, :]  # (bsz, response_length, vocab_size)
+                     log_probs = logprobs_from_logits(logits, micro_batch["responses"])
+@@ -281,7 +335,6 @@ class DataParallelPPOActor(BasePPOActor):
+ 
+     def _optimizer_step(self):
+         assert self.config.grad_clip is not None
+-
+         if isinstance(self.actor_module, FSDP):
+             grad_norm = self.actor_module.clip_grad_norm_(max_norm=self.config.grad_clip)
+         elif isinstance(self.actor_module, FSDPModule):
+diff --git a/verl/workers/fsdp_workers.py b/verl/workers/fsdp_workers.py
+index 27bc815b..6875ea15 100644
+--- a/verl/workers/fsdp_workers.py
++++ b/verl/workers/fsdp_workers.py
+@@ -128,6 +128,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
+                 timeout=datetime.timedelta(seconds=self.config.get("nccl_timeout", 600)),
+                 init_method=os.environ.get("DIST_INIT_METHOD", None),
+             )
++            get_torch_device().set_device(rank)
+ 
+         # build device mesh for FSDP
+         world_size = torch.distributed.get_world_size()
+@@ -285,7 +286,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
+ 
+         # override model kwargs
+         actor_model_config = AutoConfig.from_pretrained(
+-            local_path, trust_remote_code=trust_remote_code, attn_implementation="flash_attention_2"
++            local_path, trust_remote_code=trust_remote_code, attn_implementation="sdpa"
+         )
+ 
+         # patch for kimi-vl
+@@ -321,8 +322,9 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
+                 torch_dtype=torch_dtype,
+                 config=actor_model_config,
+                 trust_remote_code=trust_remote_code,
++                device_map = 'musa'
+             )
+-
++                                    
+             # Apply Liger kernel to the model if use_liger is set to True
+             if use_liger:
+                 from liger_kernel.transformers.monkey_patch import _apply_liger_kernel_to_instance
+diff --git a/verl/workers/megatron_workers.py b/verl/workers/megatron_workers.py
+index 5805a85f..009ea111 100644
+--- a/verl/workers/megatron_workers.py
++++ b/verl/workers/megatron_workers.py
+@@ -125,7 +125,7 @@ class MegatronWorker(Worker):
+                 self.tokenizer.chat_template = self.config.model.custom_chat_template
+ 
+         # Step 2: get the hf
+-        hf_config = AutoConfig.from_pretrained(self.local_path, trust_remote_code=trust_remote_code)
++        hf_config = AutoConfig.from_pretrained(self.local_path, trust_remote_code=True)
+ 
+         # Step 3: override the hf config
+         override_config_kwargs = {
+@@ -287,7 +287,7 @@ class ActorRolloutRefWorker(MegatronWorker, DistProfilerExtension):
+             self.dtype,
+             override_model_config,
+             override_transformer_config,
+-            self.config.model.get("trust_remote_code", False),
++            self.config.model.get("trust_remote_code", True),
+             self.config.actor.megatron.use_mbridge,
+         )
+         self.generation_config = get_generation_config(self.local_path)
+@@ -566,6 +566,9 @@ class ActorRolloutRefWorker(MegatronWorker, DistProfilerExtension):
+             log_gpu_memory_usage("After rollout init", logger=logger)
+ 
+         if self._is_ref:
++            rank = int(os.environ["RANK"])
++            get_torch_device().set_device(rank)
++            
+             self.ref_module, self.ref_model_config = self._build_model_optimizer(
+                 model_path=self.config.model.path,
+                 optim_config=None,
+diff --git a/verl/workers/rollout/vllm_rollout/vllm_musa_worker_v0.py b/verl/workers/rollout/vllm_rollout/vllm_musa_worker_v0.py
+new file mode 100644
+index 00000000..63d07813
+--- /dev/null
++++ b/verl/workers/rollout/vllm_rollout/vllm_musa_worker_v0.py
+@@ -0,0 +1,307 @@
++#
++# Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
++# This file is a part of the vllm_musa project.
++# Adapted from vllm-project/vllm/vllm/worker/worker.py
++# Copyright 2023 The vLLM team.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++#
++
++import gc
++from typing import Dict, List, Optional, Tuple, Type
++
++import os
++import time
++from datetime import datetime
++from distutils.version import StrictVersion
++
++import torch
++import torch.distributed
++from vllm import envs
++from vllm.config import VllmConfig
++from vllm.distributed.kv_transfer import ensure_kv_transfer_initialized
++from vllm.logger import init_logger
++from vllm.model_executor import set_random_seed
++from vllm.sequence import SequenceGroupMetadata
++from vllm.utils import (GiB_bytes, MemorySnapshot, memory_profiling)
++from vllm.worker.cache_engine import CacheEngine
++from vllm.worker.enc_dec_model_runner import EncoderDecoderModelRunner
++from vllm.worker.model_runner_base import ModelRunnerBase
++from vllm.worker.model_runner import GPUModelRunnerBase, ModelRunner
++
++from vllm.worker.pooling_model_runner import PoolingModelRunner
++from vllm.worker.worker_base import WorkerBase
++from vllm.worker.worker import Worker
++from vllm.distributed import (ensure_model_parallel_initialized,
++                              init_distributed_environment,
++                              set_custom_all_reduce)
++
++logger = init_logger(__name__)
++
++class MTGPUWorker(Worker):
++    """A worker class that executes (a partition of) the model on a MTGPU.
++    Each worker is associated with a single MTGPU. The worker is responsible for
++    maintaining the KV cache and executing the model on the MTGPU. In case of
++    distributed inference, each worker is assigned a partition of the model.
++    """
++
++    def __init__(
++        self,
++        vllm_config: VllmConfig,
++        local_rank: int,
++        rank: int,
++        distributed_init_method: str,
++        is_driver_worker: bool = False,
++        model_runner_cls: Optional[Type[ModelRunnerBase]] = None,
++    ) -> None:
++        # Register ops and patch when worker init.
++        from vllm_musa import ops  # noqa: F401
++        from vllm_musa import patch  # noqa: F401
++
++        WorkerBase.__init__(self, vllm_config)
++        self.parallel_config.rank = rank
++        self.local_rank = local_rank
++        self.rank = rank
++        self.distributed_init_method = distributed_init_method
++        self.is_driver_worker = is_driver_worker
++        if self.model_config.trust_remote_code:
++            # note: lazy import to avoid importing torch before initializing
++            from vllm.utils import init_cached_hf_modules
++            init_cached_hf_modules()
++
++        # Return hidden states from target model if the draft model is an
++        # mlp_speculator
++        speculative_config = self.speculative_config
++        model_config = self.model_config
++        speculative_args = {} if speculative_config is None \
++            or (speculative_config.draft_model_config.model ==
++                model_config.model) \
++            or (speculative_config.draft_model_config.hf_config.model_type
++                not in ["medusa", "mlp_speculator", "eagle"]) \
++                    else {"return_hidden_states": True}
++
++        ModelRunnerClass: Type[GPUModelRunnerBase] = ModelRunner
++        if model_config.runner_type == "pooling":
++            ModelRunnerClass = PoolingModelRunner
++        elif self.model_config.is_encoder_decoder:
++            ModelRunnerClass = EncoderDecoderModelRunner
++        self.model_runner: GPUModelRunnerBase = ModelRunnerClass(
++            vllm_config=self.vllm_config,
++            kv_cache_dtype=self.cache_config.cache_dtype,
++            is_driver_worker=is_driver_worker,
++            **speculative_args,
++        )
++        if model_runner_cls is not None:
++            self.model_runner = model_runner_cls(self.model_runner)
++
++        # Uninitialized cache engine. Will be initialized by
++        # initialize_cache.
++        self.cache_engine: List[CacheEngine]
++        # Initialize gpu_cache as pooling models don't initialize kv_caches
++        self.gpu_cache: Optional[List[List[torch.Tensor]]] = None
++        self._seq_group_metadata_cache: Dict[str, SequenceGroupMetadata] = {}
++        # Buffers saved before sleep
++        self._sleep_saved_buffers: dict[str, torch.Tensor] = {}
++        # Torch profiler. Enabled and configured through env vars:
++        # VLLM_TORCH_PROFILER_DIR=/path/to/save/trace
++        if envs.VLLM_TORCH_PROFILER_DIR:
++            self.torch_profiler_trace_dir = envs.VLLM_TORCH_PROFILER_DIR
++            logger.info(
++                "Profiling enabled. Traces will be saved to: %s",
++                self.torch_profiler_trace_dir,
++            )
++
++            def trace_handler(prof):
++                begin = time.monotonic()
++                current_time = datetime.now().strftime("%Y.%m.%d-%H:%M:%S")
++                rank = torch.distributed.get_rank()
++                save_dir = os.path.join(self.torch_profiler_trace_dir, current_time)
++                if not os.path.exists(save_dir):
++                    os.makedirs(save_dir, exist_ok=True)
++                prof.export_chrome_trace(f"{save_dir}/profile_rank{rank}.json")
++                print(
++                    f"Finished dumping profiler traces in {time.monotonic() - begin:.2f} seconds"
++                )
++
++            if StrictVersion(torch.__version__) < StrictVersion('2.5.0'):
++                activities=[
++                        torch.profiler.ProfilerActivity.CPU,
++                        torch.profiler.ProfilerActivity.MUSA,
++                    ]
++            else:
++                activities=[
++                        torch.profiler.ProfilerActivity.CPU,
++                        torch.profiler.ProfilerActivity.PrivateUse1,
++                    ]
++
++            self.profiler = torch.profiler.profile(
++                activities=activities,
++                profile_memory=True, 
++                record_shapes=True,
++                with_flops=True,
++                with_modules=True,
++                with_stack=True, 
++                on_trace_ready=trace_handler,
++            )
++        else:
++            self.profiler = None
++
++    def wake_up(self, tags: Optional[list[str]] = None) -> None:
++        from vllm.device_allocator.cumem import CuMemAllocator
++        allocator = CuMemAllocator.get_instance()
++        allocator.wake_up(tags=tags)
++
++        # Restore the buffers after level 2 sleep
++        if len(self._sleep_saved_buffers):
++            model = self.model_runner.model
++            for name, buffer in model.named_buffers():
++                if name in self._sleep_saved_buffers:
++                    buffer.data.copy_(self._sleep_saved_buffers[name].data)
++            self._sleep_saved_buffers = {}
++            
++        for cache in self.gpu_cache[0]:
++            cache.zero_()    
++
++    def init_device(self) -> None:
++        if self.device_config.device.type == "musa":
++            # os.environ["MCCL_PROTOS"] = "2"
++            self.device = torch.device(f"musa:{self.rank}") 
++            torch.musa.set_device(self.device)
++
++            _check_if_gpu_supports_dtype(self.model_config.dtype)
++            gc.collect()
++            torch.musa.empty_cache()
++        else:
++            raise RuntimeError(
++                f"Not support device type: {self.device_config.device}")
++
++        self.baseline_snapshot = MemorySnapshot()
++        # Initialize the distributed environment.
++        init_worker_distributed_environment(self.vllm_config, self.rank,
++                                            self.distributed_init_method,
++                                            self.local_rank)
++        # Set random seed.
++        set_random_seed(self.model_config.seed)
++
++    
++    @torch.inference_mode()
++    def determine_num_available_blocks(self) -> Tuple[int, int]:
++        """Profiles the peak memory usage of the model to determine how many
++        KV blocks may be allocated without OOMs.
++
++        The engine will first conduct a profiling of the existing memory usage.
++        Then, it calculate the maximum possible number of GPU and CPU blocks
++        that can be allocated with the remaining free memory.
++
++        .. tip::
++            You may limit the usage of GPU memory
++            by adjusting the `gpu_memory_utilization` parameter.
++        """
++        # Profile the memory usage of the model and get the maximum number of
++        # cache blocks that can be allocated with the remaining free memory.
++        torch.musa.empty_cache()
++        torch.musa.reset_peak_memory_stats()
++
++        free_memory_pre_profile, total_gpu_memory = torch.musa.mem_get_info()
++
++        # Execute a forward pass with dummy inputs to profile the memory usage
++        # of the model.
++        with memory_profiling(
++                self.baseline_snapshot,
++                weights_memory=self.model_runner.model_memory_usage) as result:
++            self.model_runner.profile_run()
++
++        self._assert_memory_footprint_increased_during_profiling()
++
++        memory_for_current_instance = total_gpu_memory * \
++            self.cache_config.gpu_memory_utilization
++        available_kv_cache_memory = (memory_for_current_instance -
++                                     result.non_kv_cache_memory)
++
++        # Calculate the number of blocks that can be allocated with the
++        # profiled peak memory.
++        cache_block_size = self.get_cache_block_size_bytes()
++        if cache_block_size == 0:
++            num_gpu_blocks = 0
++            num_cpu_blocks = 0
++        else:
++            num_gpu_blocks = int(available_kv_cache_memory // cache_block_size)
++            num_cpu_blocks = int(self.cache_config.swap_space_bytes //
++                                 cache_block_size)
++        num_gpu_blocks = max(num_gpu_blocks, 0)
++        num_cpu_blocks = max(num_cpu_blocks, 0)
++
++        msg = (f"Memory profiling takes {result.profile_time:.2f} seconds\n"
++               "the current vLLM instance can use "
++               "total_gpu_memory "
++               f"({(total_gpu_memory / GiB_bytes):.2f}GiB)"
++               " x gpu_memory_utilization "
++               f"({self.cache_config.gpu_memory_utilization:.2f})"
++               f" = {(memory_for_current_instance / GiB_bytes):.2f}GiB\n"
++               "model weights take "
++               f"{(result.weights_memory / GiB_bytes):.2f}GiB;"
++               " non_torch_memory takes "
++               f"{(result.non_torch_increase / GiB_bytes):.2f}GiB;"
++               " PyTorch activation peak memory takes "
++               f"{(result.torch_peak_increase / GiB_bytes):.2f}GiB;"
++               " the rest of the memory reserved for KV Cache is "
++               f"{(available_kv_cache_memory / GiB_bytes):.2f}GiB.")
++
++        logger.info(msg)
++        # Final cleanup
++        gc.collect()
++
++        return num_gpu_blocks, num_cpu_blocks
++    
++    def stop_profile(self):
++        if self.profiler is None:
++            raise RuntimeError("Profiler is not enabled.")
++        self.profiler.stop()
++        # print(
++        #     self.profiler.key_averages().table(sort_by="self_musa_time_total"))
++
++    def _assert_memory_footprint_increased_during_profiling(self):
++        # NOTE(woosuk): Here we assume that the other processes using the same
++        # GPU did not change their memory usage during the profiling.
++        free_gpu_memory, total = torch.musa.mem_get_info()
++        cuda_memory = total - free_gpu_memory
++        assert self.baseline_snapshot.cuda_memory < cuda_memory, (
++            "Error in memory profiling. "
++            f"Initial used memory {self.baseline_snapshot.cuda_memory}, "
++            f"currently used memory {cuda_memory}. "
++            f"This happens when the GPU memory was "
++            "not properly cleaned up before initializing the vLLM instance.")
++
++
++def _check_if_gpu_supports_dtype(torch_dtype: torch.dtype):
++    # Check if the GPU supports the dtype.
++    if torch_dtype == torch.bfloat16:  # noqa: SIM102
++        return True
++
++def init_worker_distributed_environment(
++    vllm_config: VllmConfig,
++    rank: int,
++    distributed_init_method: Optional[str] = None,
++    local_rank: int = -1,
++) -> None:
++    """Initialize the distributed environment."""
++    parallel_config = vllm_config.parallel_config
++    set_custom_all_reduce(not parallel_config.disable_custom_all_reduce)
++
++    init_distributed_environment(parallel_config.world_size, rank,
++                                 distributed_init_method, local_rank, backend="mccl")
++    ensure_model_parallel_initialized(parallel_config.tensor_parallel_size,
++                                      parallel_config.pipeline_parallel_size)
++
++    ensure_kv_transfer_initialized(vllm_config)
++
+diff --git a/verl/workers/rollout/vllm_rollout/vllm_rollout_spmd.py b/verl/workers/rollout/vllm_rollout/vllm_rollout_spmd.py
+index be40e195..9fd54df9 100644
+--- a/verl/workers/rollout/vllm_rollout/vllm_rollout_spmd.py
++++ b/verl/workers/rollout/vllm_rollout/vllm_rollout_spmd.py
+@@ -177,14 +177,16 @@ class vLLMRollout(BaseRollout):
+                 )
+             else:
+                 logger.warning(f"cudagraph_capture_sizes must be a list, but got {cudagraph_capture_sizes}")
+-
++        
++        import os
++        vllm_block_size = int(os.environ.get('vllm_block_size',64))
+         self.inference_engine = LLM(
+             model=model_path,
+             enable_sleep_mode=config.free_cache_engine,
+             tensor_parallel_size=tensor_parallel_size,
+             distributed_executor_backend="external_launcher",
+             dtype=config.dtype,
+-            enforce_eager=config.enforce_eager,
++            enforce_eager=True,#config.enforce_eager
+             gpu_memory_utilization=config.gpu_memory_utilization,
+             disable_custom_all_reduce=True,
+             skip_tokenizer_init=False,
+@@ -193,10 +195,12 @@ class vLLMRollout(BaseRollout):
+             load_format=load_format,
+             disable_log_stats=config.disable_log_stats,
+             max_num_batched_tokens=max_num_batched_tokens,
+-            enable_chunked_prefill=config.enable_chunked_prefill,
+-            enable_prefix_caching=True,
++            #enable_chunked_prefill=config.enable_chunked_prefill,
++            #enable_prefix_caching=True,
+             trust_remote_code=trust_remote_code,
+             seed=config.get("seed", 0),
++            worker_cls = 'vllm_musa.v0.musa_worker.MTGPUWorker',#'vllm_musa.worker.musa_worker.MTGPUWorker' ',
++            block_size = vllm_block_size,
+             **compilation_config,
+             **lora_kwargs,
+             **engine_kwargs,
+@@ -337,7 +341,7 @@ class vLLMRollout(BaseRollout):
+                 prompts=vllm_inputs,  # because we have already convert it to prompt token id
+                 sampling_params=self.sampling_params,
+                 lora_request=lora_requests,
+-                use_tqdm=False,
++                use_tqdm=True,
+             )
+ 
+             # TODO(sgm): disable logprob when recompute_log_prob is enable
+diff --git a/verl/workers/rollout/vllm_rollout/vllm_worker_musa.py b/verl/workers/rollout/vllm_rollout/vllm_worker_musa.py
+new file mode 100644
+index 00000000..cb854f2d
+--- /dev/null
++++ b/verl/workers/rollout/vllm_rollout/vllm_worker_musa.py
+@@ -0,0 +1,289 @@
++#
++# Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
++# This file is a part of the vllm_musa project.
++# Adapted from vllm-project/vllm/vllm/worker/worker.py
++# Copyright 2023 The vLLM team.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++#
++
++import gc
++from typing import Dict, List, Optional, Tuple, Type
++
++import os
++import time
++from datetime import datetime
++
++import torch
++import torch.distributed
++from vllm import envs
++from vllm.config import VllmConfig
++from vllm.logger import init_logger
++from vllm.model_executor import set_random_seed
++from vllm.sequence import SequenceGroupMetadata
++from vllm.utils import (GiB_bytes, MemorySnapshot, memory_profiling)
++from vllm.worker.cache_engine import CacheEngine
++from vllm.worker.enc_dec_model_runner import EncoderDecoderModelRunner
++from vllm.worker.model_runner_base import ModelRunnerBase
++from vllm.worker.model_runner import GPUModelRunnerBase, ModelRunner
++
++from vllm.worker.pooling_model_runner import PoolingModelRunner
++from vllm.worker.worker_base import WorkerBase
++from vllm.worker.worker import Worker
++from vllm.distributed import (ensure_kv_transfer_initialized,
++                              ensure_model_parallel_initialized,
++                              init_distributed_environment,
++                              set_custom_all_reduce)
++from vllm.device_allocator.cumem import CuMemAllocator
++logger = init_logger(__name__)
++
++class MTGPUWorker(Worker):
++    """A worker class that executes (a partition of) the model on a MTGPU.
++    Each worker is associated with a single MTGPU. The worker is responsible for
++    maintaining the KV cache and executing the model on the MTGPU. In case of
++    distributed inference, each worker is assigned a partition of the model.
++    """
++
++    def __init__(
++        self,
++        vllm_config: VllmConfig,
++        local_rank: int,
++        rank: int,
++        distributed_init_method: str,
++        is_driver_worker: bool = False,
++        model_runner_cls: Optional[Type[ModelRunnerBase]] = None,
++    ) -> None:
++        # Register ops and patch when worker init.
++        from vllm_musa import ops  # noqa: F401
++        from vllm_musa import patch  # noqa: F401
++        
++        torch.musa.set_device(rank)
++    
++        WorkerBase.__init__(self, vllm_config)
++        self.parallel_config.rank = rank
++        self.local_rank = local_rank
++        self.rank = rank
++        self.distributed_init_method = distributed_init_method
++        self.is_driver_worker = is_driver_worker
++        if self.model_config.trust_remote_code:
++            # note: lazy import to avoid importing torch before initializing
++            from vllm.utils import init_cached_hf_modules
++            init_cached_hf_modules()
++
++        # Return hidden states from target model if the draft model is an
++        # mlp_speculator
++        speculative_config = self.speculative_config
++        model_config = self.model_config
++        speculative_args = {} if speculative_config is None \
++            or (speculative_config.draft_model_config.model ==
++                model_config.model) \
++            or (speculative_config.draft_model_config.hf_config.model_type
++                not in ["medusa", "mlp_speculator", "eagle"]) \
++                    else {"return_hidden_states": True}
++
++        ModelRunnerClass: Type[GPUModelRunnerBase] = ModelRunner
++        if model_config.runner_type == "pooling":
++            ModelRunnerClass = PoolingModelRunner
++        elif self.model_config.is_encoder_decoder:
++            ModelRunnerClass = EncoderDecoderModelRunner
++        self.model_runner: GPUModelRunnerBase = ModelRunnerClass(
++            vllm_config=self.vllm_config,
++            kv_cache_dtype=self.cache_config.cache_dtype,
++            is_driver_worker=is_driver_worker,
++            **speculative_args,
++        )
++        if model_runner_cls is not None:
++            self.model_runner = model_runner_cls(self.model_runner)
++
++        # Uninitialized cache engine. Will be initialized by
++        # initialize_cache.
++        self.cache_engine: List[CacheEngine]
++        # Initialize gpu_cache as pooling models don't initialize kv_caches
++        self.gpu_cache: Optional[List[List[torch.Tensor]]] = None
++        self._seq_group_metadata_cache: Dict[str, SequenceGroupMetadata] = {}
++
++        # Torch profiler. Enabled and configured through env vars:
++        # VLLM_TORCH_PROFILER_DIR=/path/to/save/trace
++        if envs.VLLM_TORCH_PROFILER_DIR:
++            self.torch_profiler_trace_dir = envs.VLLM_TORCH_PROFILER_DIR
++            logger.info(
++                "Profiling enabled. Traces will be saved to: %s",
++                self.torch_profiler_trace_dir,
++            )
++
++            def trace_handler(prof):
++                begin = time.monotonic()
++                current_time = datetime.now().strftime("%Y.%m.%d-%H:%M:%S")
++                rank = torch.distributed.get_rank()
++                save_dir = os.path.join(self.torch_profiler_trace_dir, current_time)
++                if not os.path.exists(save_dir):
++                    os.makedirs(save_dir, exist_ok=True)
++                prof.export_chrome_trace(f"{save_dir}/profile_rank{rank}.json")
++                print(
++                    f"Finished dumping profiler traces in {time.monotonic() - begin:.2f} seconds"
++                )
++
++            self.profiler = torch.profiler.profile(
++                activities=[
++                    torch.profiler.ProfilerActivity.CPU,
++                    torch.profiler.ProfilerActivity.MUSA,
++                ],
++                profile_memory=True, 
++                record_shapes=True,
++                with_flops=True,
++                with_modules=True,
++                with_stack=True, 
++                on_trace_ready=trace_handler,
++            )
++        else:
++            self.profiler = None
++
++
++    def init_device(self) -> None:
++        if self.device_config.device.type == "musa":
++            # os.environ["MCCL_PROTOS"] = "2"
++            self.device = torch.device(f"musa:{self.rank}") 
++            _check_if_gpu_supports_dtype(self.model_config.dtype)
++            gc.collect()
++            torch.musa.empty_cache()
++            torch.musa.reset_peak_memory_stats()
++        else:
++            raise RuntimeError(
++                f"Not support device type: {self.device_config.device}")
++
++        self.baseline_snapshot = MemorySnapshot()
++        # Initialize the distributed environment.
++        init_worker_distributed_environment(self.vllm_config, self.rank,
++                                            self.distributed_init_method,
++                                            self.local_rank)
++        # Set random seed.
++        set_random_seed(self.model_config.seed)
++
++    
++    def wake_up(self) -> None:
++        allocator = CuMemAllocator.get_instance()
++        allocator.wake_up()
++        #HACK: the cache may become abnormal due to MumemAllocator.
++        for cache in self.gpu_cache[0]:
++            cache.zero_()
++            
++    @torch.inference_mode()
++    def determine_num_available_blocks(self) -> Tuple[int, int]:
++        """Profiles the peak memory usage of the model to determine how many
++        KV blocks may be allocated without OOMs.
++
++        The engine will first conduct a profiling of the existing memory usage.
++        Then, it calculate the maximum possible number of GPU and CPU blocks
++        that can be allocated with the remaining free memory.
++
++        .. tip::
++            You may limit the usage of GPU memory
++            by adjusting the `gpu_memory_utilization` parameter.
++        """
++        # Profile the memory usage of the model and get the maximum number of
++        # cache blocks that can be allocated with the remaining free memory.
++
++        torch.musa.empty_cache()
++        torch.musa.reset_peak_memory_stats()
++
++        free_memory_pre_profile, total_gpu_memory = torch.musa.mem_get_info()
++
++        # Execute a forward pass with dummy inputs to profile the memory usage
++        # of the model.
++        import torch_musa
++        #torch.musa.set_device(int(os.environ.get("RANK", 0)))
++        print('device_info in vllm_worker_warp_musa determine_num_available_blocks',self.device_config.device,torch_musa.current_device())
++                                                           
++        
++        with memory_profiling(
++                self.baseline_snapshot,
++                weights_memory=self.model_runner.model_memory_usage) as result:
++            self.model_runner.profile_run()
++
++        self._assert_memory_footprint_increased_during_profiling()
++
++        memory_for_current_instance = total_gpu_memory * \
++            self.cache_config.gpu_memory_utilization
++        available_kv_cache_memory = (memory_for_current_instance -
++                                     result.non_kv_cache_memory)
++
++        # Calculate the number of blocks that can be allocated with the
++        # profiled peak memory.
++        cache_block_size = self.get_cache_block_size_bytes()
++        if cache_block_size == 0:
++            num_gpu_blocks = 0
++            num_cpu_blocks = 0
++        else:
++            num_gpu_blocks = int(available_kv_cache_memory // cache_block_size)
++            num_cpu_blocks = int(self.cache_config.swap_space_bytes //
++                                 cache_block_size)
++        num_gpu_blocks = max(num_gpu_blocks, 0)
++        num_cpu_blocks = max(num_cpu_blocks, 0)
++
++        msg = (f"Memory profiling takes {result.profile_time:.2f} seconds\n"
++               "the current vLLM instance can use "
++               "total_gpu_memory "
++               f"({(total_gpu_memory / GiB_bytes):.2f}GiB)"
++               " x gpu_memory_utilization "
++               f"({self.cache_config.gpu_memory_utilization:.2f})"
++               f" = {(memory_for_current_instance / GiB_bytes):.2f}GiB\n"
++               "model weights take "
++               f"{(result.weights_memory / GiB_bytes):.2f}GiB;"
++               " non_torch_memory takes "
++               f"{(result.non_torch_increase / GiB_bytes):.2f}GiB;"
++               " PyTorch activation peak memory takes "
++               f"{(result.torch_peak_increase / GiB_bytes):.2f}GiB;"
++               " the rest of the memory reserved for KV Cache is "
++               f"{(available_kv_cache_memory / GiB_bytes):.2f}GiB.")
++
++        logger.info(msg)
++        # Final cleanup
++        gc.collect()
++
++        return num_gpu_blocks, num_cpu_blocks
++
++    def _assert_memory_footprint_increased_during_profiling(self):
++        # NOTE(woosuk): Here we assume that the other processes using the same
++        # GPU did not change their memory usage during the profiling.
++        free_gpu_memory, total = torch.musa.mem_get_info()
++        cuda_memory = total - free_gpu_memory
++        assert self.baseline_snapshot.cuda_memory < cuda_memory, (
++            "Error in memory profiling. "
++            f"Initial used memory {self.baseline_snapshot.cuda_memory}, "
++            f"currently used memory {cuda_memory}. "
++            f"This happens when the GPU memory was "
++            "not properly cleaned up before initializing the vLLM instance.")
++
++
++def _check_if_gpu_supports_dtype(torch_dtype: torch.dtype):
++    # Check if the GPU supports the dtype.
++    if torch_dtype == torch.bfloat16:  # noqa: SIM102
++        return True
++
++def init_worker_distributed_environment(
++    vllm_config: VllmConfig,
++    rank: int,
++    distributed_init_method: Optional[str] = None,
++    local_rank: int = -1,
++) -> None:
++    """Initialize the distributed environment."""
++    parallel_config = vllm_config.parallel_config
++    set_custom_all_reduce(not parallel_config.disable_custom_all_reduce)
++
++    init_distributed_environment(parallel_config.world_size, rank,
++                                 distributed_init_method, local_rank, backend="mccl")
++    ensure_model_parallel_initialized(parallel_config.tensor_parallel_size,
++                                      parallel_config.pipeline_parallel_size)
++
++    ensure_kv_transfer_initialized(vllm_config)
++    
+diff --git a/verl/workers/sharding_manager/fsdp_vllm.py b/verl/workers/sharding_manager/fsdp_vllm.py
+index 73866ebb..102deeae 100644
+--- a/verl/workers/sharding_manager/fsdp_vllm.py
++++ b/verl/workers/sharding_manager/fsdp_vllm.py
+@@ -205,14 +205,12 @@ class FSDPVLLMShardingManager(BaseShardingManager):
+             else:
+                 params = self.module.state_dict()
+             params = convert_weight_keys(params, getattr(self.module, "_fsdp_wrapped_module", self.module))
+-
+             if self.offload_param:
+                 offload_fsdp_model_to_cpu(self.module)
+             log_gpu_memory_usage("After state_dict() in sharding manager memory", logger=logger)
+-
+             if self.rollout_config.free_cache_engine:
+                 if "tags" in inspect.signature(self.inference_engine.wake_up).parameters:
+-                    self.inference_engine.wake_up(tags=["weights"])
++                    self.inference_engine.wake_up()#tags=["weights"]
+                 else:
+                     self.inference_engine.wake_up()
+ 
+diff --git a/verl/workers/sharding_manager/megatron_vllm.py b/verl/workers/sharding_manager/megatron_vllm.py
+index 2c8cf4b4..fc092400 100644
+--- a/verl/workers/sharding_manager/megatron_vllm.py
++++ b/verl/workers/sharding_manager/megatron_vllm.py
+@@ -151,7 +151,8 @@ class MegatronVLLMShardingManager(BaseShardingManager):
+ 
+             if self.rollout_config.free_cache_engine:
+                 if "tags" in inspect.signature(self.inference_engine.wake_up).parameters:
+-                    self.inference_engine.wake_up(tags=["weights"])
++                    self.inference_engine.wake_up()
++                    #self.inference_engine.wake_up(tags=["weights"])
+                 else:
+                     self.inference_engine.wake_up()
+             if self.bridge is not None:

@@ -1,0 +1,10 @@
+verl
+Megatron-LM
+examples/outputs
+examples/models
+examples/tensorboard_log
+examples/.log 
+examples/*.py
+**/__pycache__/
+# large files
+examples/data 
