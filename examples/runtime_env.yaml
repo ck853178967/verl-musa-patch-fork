@@ -14,7 +14,7 @@ env_vars:
   MUSA_BLOCK_SCHEDULE_MODE: "1"
   MUSA_BLOCK_DISTRIBUTION_GRANULARITY: "0"
   MUSA_EXECUTION_TIMEOUT: "32000000"
-  MUSA_LAUNCH_BLOCKING: "1"
+  # MUSA_LAUNCH_BLOCKING: "1"
   ACCELERATOR_BACKEND: "musa"
   MCCL_PROTOS: "2"
   MCCL_CHECK_POINTERS: "0"
@@ -24,8 +24,8 @@ env_vars:
   FSDP_CPU_RAM_EFFICIENT_LOADING: '1'
   VLLM_USE_V1: '0'
   LD_LIBRARY_PATH: /usr/local/musa/lib:$LD_LIBRARY_PATH
-  MUSA_PATCH_PATH: "/data/kun.cheng.39019/musacode/ck-notes-and-src-codes/RL-code/verl-musa-patch-fork"
-  PYTHONPATH: "/data/kun.cheng.39019/musacode/ck-notes-and-src-codes/RL-code/verl_musakernel"
+  MUSA_PATCH_PATH: "/data/data-32065/kun.cheng/musacode/ck-notes-and-src-codes/RL-code/verl-musa-patch"
+  PYTHONPATH: "/data/data-32065/kun.cheng/musacode/ck-notes-and-src-codes/RL-code/verl-musa-patch/verl:"
   #VLLM_WORKER_MULTIPROC_METHOD: spawn
   #VLLM_LOGGING_LEVEL: DEBUG
   #MUSA_LAUNCH_BLOCKING: '1'

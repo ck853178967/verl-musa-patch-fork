@@ -10,7 +10,7 @@ set -x
 
 # -------------- exp vars ---------------
 project_name='verl_grpo_kernelbook_musa'
-experiment_name='base-model-30b-a3b-rl-v0-120-nothinking-2k2k-0927-1'
+experiment_name='base-model-30b-a3b-rl-v0-120-nothinking-2k2k-1020-1'
 
 adv_estimator=grpo
 
@@ -54,15 +54,15 @@ fsdp_size=16
 # Paths
 # MODEL_PATH=/data/models/Qwen/Qwen3-Coder-30B-A3B-Instruct
 # MODEL_PATH=/data/kun.cheng.39019/musacode/ckpts/cpt/v0-20250919-190859/checkpoint-400
-MODEL_PATH=/data/kun.cheng.39019/musacode/RL-wksp/30b/checkpoints/verl_grpo_kernelbook_musa/cpt-v0-400-qwen3-30b-a3b-nothinking-4k-0923-1/global_step_120/actor_hf
+MODEL_PATH=/data/data-32065/kun.cheng/musacode/RL-wksp/30b/checkpoints/verl_grpo_kernelbook_musa/cpt-v0-400-qwen3-30b-a3b-nothinking-4k-0923-1/global_step_120/actor_hf
 # DIST_CKPT_PATH=/data/kechun/models/Qwen3-30B-A3B-Instruct-2507-clip-mcore
 
 # train_files=/data/kun.cheng/musacode/data/RL-data/0912-deepscaler-data/train_rename.parquet
 # test_files=/data/kun.cheng/musacode/data/RL-data/0912-deepscaler-data/aime_rename.parquet
 # train_files=/data/kun.cheng/musacode/ck-notes-and-src-codes/RL-code/verl-musa-patch/examples/data/dapo_train_16k.parquet
 # test_files=/data/kun.cheng/musacode/ck-notes-and-src-codes/RL-code/verl-musa-patch/examples/data/dapo_val_1k.parquet
-train_files=/data/kun.cheng.39019/musacode/data/0920-rl-data-kernel-book-musa/train.parquet
-test_files=/data/kun.cheng.39019/musacode/data/0920-rl-data-kernel-book-musa/val.parquet
+train_files=/data/data-32065/kun.cheng/musacode/data/0920-rl-data-kernel-book-musa/train.parquet
+test_files=/data/data-32065/kun.cheng/musacode/data/0920-rl-data-kernel-book-musa/val.parquet
 
 # SCRIPT_PATH=$(readlink -f "$0") # just use .local path
 # SCRIPT_DIR=$(dirname "$SCRIPT_PATH")
@@ -79,10 +79,10 @@ touch ${LOG_FILE}
 CKPTS_DIR=${workspace_path}/checkpoints/${project_name}/${experiment_name}
 # mkdir -p ${CKPTS_DIR}
 
-export MUSA_PATCH_PATH=/data/kun.cheng.39019/musacode/ck-notes-and-src-codes/RL-code/verl-musa-patch-fork
+export MUSA_PATCH_PATH=/data/data-32065/kun.cheng/musacode/ck-notes-and-src-codes/RL-code/verl-musa-patch
 
-VERL_PATCH='/data/kun.cheng.39019/musacode/ck-notes-and-src-codes/RL-code/verl_musakernel'
-export PYTHONPATH=${VERL_PATCH}:${PYTHONPATH}
+VERL_PATCH='/data/data-32065/kun.cheng/musacode/ck-notes-and-src-codes/RL-code/verl-musa-patch/verl'
+export PYTHONPATH=${VERL_PATCH}:${MUSA_PATCH_PATH}:${PYTHONPATH}
 
 export TENSORBOARD_DIR="${workspace_path}/tensorboard_log/${project_name}/${experiment_name}" ##
 # make local runtime_env.yaml
@@ -125,15 +125,15 @@ NGPUS_PER_NODE=${NGPUS_PER_NODE:-8}
 export MY_RAY_ADDRESS="http://127.0.0.1:8265"
 
 # --runtime-env="${workspace_path}/runtime_env.yaml" \
-# 
-
+#   --no-wait \
+# -m verl.trainer.main_ppo \
 # python -m debugpy --listen 0.0.0.0:5678 --wait-for-client \
 ray job submit --address="${MY_RAY_ADDRESS}" \
   --runtime-env=./runtime_env.yaml \
-  --no-wait \
   --  \
     python3 \
-    -m verl.trainer.main_ppo --config-path="$CONFIG_PATH" \
+    ${VERL_PATCH}/verl/trainer/main_ppo.py \
+    --config-path="$CONFIG_PATH" \
     --config-name='ppo_trainer.yaml' \
     algorithm.adv_estimator=grpo \
     data.train_files="$train_files" \
@@ -161,9 +161,9 @@ ray job submit --address="${MY_RAY_ADDRESS}" \
     actor_rollout_ref.actor.ppo_max_token_len_per_gpu=${actor_ppo_max_token_len} \
     actor_rollout_ref.ref.log_prob_max_token_len_per_gpu=${infer_ppo_max_token_len} \
     actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu=${infer_ppo_max_token_len} \
-    actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=4 \
-    actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=4 \
-    actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=8 \
+    actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=1 \
+    actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=1 \
+    actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=1 \
     actor_rollout_ref.model.path="${MODEL_PATH}" \
     actor_rollout_ref.model.enable_gradient_checkpointing=True \
     actor_rollout_ref.actor.optim.lr=1e-6 \
